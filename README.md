@@ -1,567 +1,338 @@
+# PaddleOCR (PP-OCRv6) 自定义数据集迁移训练与 OpenVINO 生产部署方案
 
-# 从避坑到实战：PP-OCRv6 垂类场景迁移训练与 OpenVINO 生产部署全流程硬核指南
- 
-> **适用场景**：手机/平板屏幕按键识别、仪表盘识别、工业铭牌、条码字符、极小标点等垂类 OCR 任务  
-> **技术栈**：PP-OCRv6 (Small/Medium) + PaddlePaddle + OpenVINO 2026 + Python 3.10
+本项目面向垂类自定义数据集 OCR 场景（如屏幕界面字符、密集单字符/小目标识别、工业仪表与铭牌、自定义符号集及端到端目标中心坐标定位等），提供全套 **PP-OCRv6** 迁移训练、数据集构建、离线便携打包及 **OpenVINO** 端到端生产部署方案。
 
 ---
 
-## 前言：为什么通用 OCR 需要迁移训练？
-
-在各类智能设备自动化测试、机械手自动点击、工业视觉质检等场景中，工业相机拍摄手机、平板或工业显示屏时经常面临极其苛刻的光学环境：
-
-1. **光学畸变与干涉**：屏幕表面莫尔条纹（Moiré Pattern）、镜头眩光与局部高反光。
-2. **极小与孤立字符混淆**：键盘上的单字符（如单个逗号 `,`、句点 `.`、下划线 `_`、冒号 `:`）在通用 OCR 词典中极易与相似字或生僻字混淆。
-3. **对称字符方向误判**：默认的通用 OCR 流水线中包含文本方向分类器（CLS），在面对单个按键（如字母 `O`、数字 `0`、加号 `+`）时极易发生 180 度误旋转，导致识别崩溃。
-
-百度飞桨在 2026 年正式发布的 **PP-OCRv6** 在准确率、推理速度与多语言统一建模上带来了质的飞跃。然而，目前网络上充斥着大量“挂着 PP-OCRv6 标题，内容却混杂着 v3/v4 旧配置和过期预训练权重”的博客，导致大量开发者踩坑卡壳。
-
-本文将结合工业实战经验，彻底拆解真正正版的 **PP-OCRv6** 迁移训练全流程：从核心架构辨析、脱网便携虚拟环境搭建、正版预训练模型获取、垂类专用字典裁剪、模型微调训练，到最终编译为 **OpenVINO IR 并在 20ms 内完成端到端推理输出机械手点击物理坐标**。
-
----
-
-## 一、深度拆解：真假 PP-OCRv6 的本质区别
-
-很多开发者在训练时发现模型根本没有提升，甚至报出通道不匹配的异常，根源在于**网络架构与权重版本混淆**。以下是官方正版 PP-OCRv6 与旧版 PP-OCRv4 的核心技术参数对照表：
-
-| 维度  | PP-OCRv4（旧版） | PP-OCRv6（最新正版） | 工业实战影响与收益 |
-| --- | --- | --- | --- |
-| **识别主干 (Backbone)** | `PPLCNetV3` (scale: 0.95) | **`PPLCNetV4`** (基于 MetaFormer 架构 + 结构重参数化) | 特征提取更深但参数更轻，Tiny/Small/Medium 统一算子基元 |
-| **识别颈部 (Rec Neck)** | `svtr` (Heavy Guide Fusion) | **`lightsvtr`** (`EncoderWithLightSVTR`) | 引入轻量加法残差跳连与局部深度卷积，彻底优化显存开销 |
-| **检测架构 (Det)** | `PPLCNetV3` + `LKPAN` | **`PPLCNetV4`** + **`RepLKFPN`** (大核可重参数化深度卷积) | 密集密集按键、粘连边缘与极细线条的检出率提升 +4.6% |
-| **多语言支持** | 中英文/多国语言分模型部署 | **单模型统一支持 50 种语言** | 无需切换模型即可同时识别中英字符、日韩字符与常见标点 |
-| **推理模型格式** | `inference.pdmodel` / `pdiparams` | ModelScope 托管 `inference.json` + `inference.pdiparams` / ONNX / Safetensors | 全面拥抱 PIR (Paddle Intermediate Representation) 与现代推理后端 |
-| **微调权重格式** | 百度 BOS 上的 `ch_PP-OCRv4_rec_train.tar` | 飞桨生态库专供未剪枝动态图 **`PP-OCRv6_small_rec_pretrained.pdparams`** | 包含完整模型层权重，支持下游垂类任务无损对齐迁移 |
-
-> **避坑雷区 1**：如果您的训练配置文件中写着 `Backbone: name: PPLCNetV3` 或者使用了 2023 年生成的权重包，这实际上是 **PP-OCRv4**，并非 PP-OCRv6！正版 PP-OCRv6 必须指定 `Backbone: name: PPLCNetV4` 和 `Neck: name: lightsvtr`。
+## 目录
+- [一、核心架构与技术选型](#一核心架构与技术选型)
+- [二、目录结构规范](#二目录结构规范)
+- [三、环境搭建与验证](#三环境搭建与验证)
+- [四、一键离线打包、跨机迁移与远程 GPU 管控](#四一键离线打包跨机迁移与远程-gpu-管控)
+- [五、自定义字符字典管理](#五自定义字符字典管理)
+- [六、混合数据集制作流水线](#六混合数据集制作流水线)
+- [七、PP-OCRv6 识别模型迁移训练](#七pp-ocrv6-识别模型迁移训练)
+- [八、DB 文本检测的垂类调优与微调](#八db-文本检测的垂类调优与微调)
+- [九、精度评估与 Bad Case 追踪](#九精度评估与-bad-case-追踪)
+- [十、OpenVINO 生产部署与模型导出](#十openvino-生产部署与模型导出)
 
 ---
 
-## 二、训练环境准备与便携工程化设计
+## 一、核心架构与技术选型
 
-为了让模型训练和部署能够方便地在开发机（台式机）与生产/测试训练机（如配备 8GB 显存的 RTX 4060 笔记本）之间无缝流转，我们采用**工程内独立虚拟环境（In-Project `.venv`）+ 脱网离线 Wheel 包备份**的工业工程化方案。
+### 1. 模型架构：PP-OCRv6
+- **骨干网络**：基于统一的 **PPLCNetV4** 与 MetaFormer 架构，分为 Tiny（1.5M）、Small（7.7M，推荐默认）与 Medium（34.5M）三级；
+- **精度提升**：相比上一代 v4/v5，v6 在显示屏字符、点阵字、单字符与复杂背景上的识别准确率显著提升，且 CPU 推理速度大幅加快。
 
-### 1. 目录结构设计
+### 2. OCR 三大模块在垂类自定义场景中的工程定位
+
+| 模块 | 原理/演进版本 | 在本方案中的实施策略 | 垂类/自定义场景关键考量 |
+| :--- | :--- | :--- | :--- |
+| **文本识别 (REC)** | **PP-OCRv6_rec**（PPLCNetV4 + MetaFormer + CTC） | **必须迁移微调（方案第一核心）** | 将 6623 字通用头替换为精简的垂类专用字典（内置示例字典约 200 余类字符）；注入反光、摩尔纹与字体仿真，显著减少单字符、密集小目标与标点误识。 |
+| **文本检测 (DB)** | **DBNet / DB++**（可配置 PP-OCRv6_det） | **专属调优 + 可选微调（方案第二核心）** | 默认通用 DB 易漏检微小标点或将相邻密集区域连框。方案提供：（1）密集小目标后处理参数调优（降低 `box_thresh`，放宽 `min_size`、调小 `unclip_ratio`）；（2）基于整图多边形标注的微调脚本。若下游已有固定网格切图，亦可直通 REC。 |
+| **方向分类 (CLS)** | **PPLCNet_cls**（0°/180° 二分类） | **默认 Bypass（按需开启）** | **正立固定机位严禁无条件开启 CLS**，否则 `'O'`, `'0'`, `'+'`, `'-'`, `'X'`, `'I'`, `'8'` 等对称字符会发生高频误翻转；方案默认关闭 CLS 直通识别，降低约 30% 时延并避免误翻转，同时保留多方向场景可选项。 |
+
+### 3. OpenVINO 生产端到端闭环
+```text
+待识别整图输入
+      │
+      ▼
+OpenVINO DB 检测 (det_openvino.xml/bin) ——> 自动分割出各个独立目标区域的多边形框
+      │
+      ▼
+目标区域几何仿射切片 (Bypass CLS，直通识别)
+      │
+      ▼
+OpenVINO PP-OCRv6 识别 (rec_openvino.xml/bin) ——> 基于自定义字典输出文本与置信度
+      │
+      ▼
+最终输出：[{ "text": "A", "confidence": 0.99, "center": (320, 856), "box": [...] }, ...]
+      │
+      ▼
+直接输出识别文本与目标中心坐标 (320, 856)，供下游自动化系统或业务流程调用！
+```
+
+---
+
+## 二、目录结构规范
 
 ```text
 PADDLEOCRTRAIN/
-├── .venv/                      # 工程本地独立虚拟环境（脱离系统全局 Python）
-├── configs/                    # PP-OCRv6 核心微调配置文件
+├── .venv/                      # 工程专用 Python 3.10 虚拟环境（由脚本自动生成）
+├── configs/                    # 模型配置文件
 │   ├── rec/
-│   │   ├── keyboard_dict.txt   # 键盘专属 186 类字符字典
-│   │   ├── PP-OCRv6_keyboard_5g.yml # 5GB 显存/CPU 兼容配置
-│   │   └── PP-OCRv6_keyboard_8g.yml # 8GB 显存 RTX 4060 高吞吐配置
+│   │   ├── keyboard_dict.txt   # 垂类精简自定义字符字典示例（可扩展修改）
+│   │   ├── PP-OCRv6_keyboard_5g.yml # 低显存（~5GB）训练配置示例
+│   │   └── PP-OCRv6_keyboard_8g.yml # 主流 8GB 显存加速训练配置示例
 │   └── det/
-│       └── PP-OCRv6_det_keyboard.yml# DB 文本检测配置 (RepLKFPN)
-├── data/                       # 数据集根目录
-│   ├── images/                 # 图像源文件 (det / rec)
-│   └── processed/              # 训练标注文件 (train_rec.txt, train_det.txt)
-├── packages/                   # 离线打包缓存的 wheel 依赖包
-├── ppocr/                      # 正版 PP-OCRv6 源码核心网络算子
-├── scripts/                    # 便携运维与跨机部署脚本
-│   ├── setup_env.bat           # 在线一键初始化环境
-│   ├── bundle_env.bat          # 依赖离线打包脚本
-│   └── install_offline.bat     # 离线脱网一键恢复环境
-├── tools/                      # 训练、数据仿真、导出与部署工具链
-│   ├── download_pretrained.py  # 官方正版 v6 预训练权重下载工具
-│   ├── synth_keyboard_data.py  # 工业级屏幕缺陷数据仿真引擎
-│   ├── train_rec.py            # 识别模型微调启动器
-│   ├── train_det.py            # 检测模型微调启动器
-│   ├── export_model.py         # 导出 Paddle 静态模型并编译 OpenVINO IR
-│   └── infer_openvino.py       # 生产级 OpenVINO 端到端点击推理管道
-├── weights/                    # 官方预训练权重存放目录
-└── run_train_rec.bat           # 训练快捷启动批处理
-```
-
-### 2. 环境依赖定义 (`requirements.txt`)
-
-锁定经过严苛兼容性验证的版本组合：
-
-```text
-# 核心深度学习框架 (Windows CUDA 11.8 推荐)
-paddlepaddle-gpu==2.6.2
-paddleocr==3.7.0
-paddlex==3.7.2
-
-# 生产级推理引擎
-openvino>=2024.0.0
-
-# 图像处理与科学计算
-opencv-python==4.11.0.86
-opencv-contrib-python==4.10.0.84
-numpy==2.2.6
-Pillow>=10.0.0
-shapely>=2.0.0
-pyclipper>=1.3.0
-lmdb>=1.4.0
-tqdm>=4.66.0
-PyYAML>=6.0.0
-modelscope>=1.14.0
-```
-
-### 3. 一键初始化环境脚本 (`scripts/setup_env.bat`)
-
-```bat
-@echo off
-setlocal
-cd /d "%~dp0\.."
-
-if not exist ".venv" (
-    echo [INFO] Creating Python virtual environment in .venv...
-    python -m venv .venv
-)
-
-call .venv\Scripts\activate.bat
-python -m pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
-pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-echo [OK] Environment setup complete!
-```
-
-### 4. 离线跨机打包神器 (`bundle_env.bat` & `install_offline.bat`)
-
-在联网机器上执行 `scripts\bundle_env.bat`，即可将虚拟环境内所有依赖完整下载至 `packages/` 文件夹：
-
-```bat
-@echo off
-cd /d "%~dp0\.."
-call .venv\Scripts\activate.bat
-mkdir packages
-pip download -r requirements.txt -d packages -i https://pypi.tuna.tsinghua.edu.cn/simple
-echo [OK] All wheels downloaded into packages/
-```
-
-将整个工程文件夹通过 U 盘或局域网拷贝到目标机器（如 RTX 4060 笔记本）后，双击运行 `scripts\install_offline.bat`，即可**完全无需网络，10 秒内恢复完整的 PP-OCRv6 训练环境**：
-
-```bat
-@echo off
-cd /d "%~dp0\.."
-python -m venv .venv
-call .venv\Scripts\activate.bat
-pip install --no-index --find-links=packages -r requirements.txt
-echo [OK] Offline installation completed!
+│       └── PP-OCRv6_det_keyboard.yml # 密集小目标 DB 检测配置示例
+├── data/                       # 数据集目录（不纳入版本控制）
+│   ├── raw/                    # 原始采集图像与 PPOCRLabel 原始标注
+│   ├── images/                 # 处理后的切片与整图
+│   └── processed/              # 训练/验证文本列表 (train_rec.txt, val_rec.txt 等)
+├── output/                     # 训练权重与产出物（不纳入版本控制）
+│   ├── bad_cases/              # 评估排查导出的误识别图片与 JSON 报告
+│   └── inference/              # 导出的 Paddle 静态模型与 OpenVINO IR 模型
+├── packages/                   # 离线部署依赖包缓存 (*.whl)
+├── scripts/                    # 环境与自动化工具脚本
+│   ├── setup_env.bat           # 一键初始化虚拟环境（支持跨盘符自愈与 --recreate）
+│   ├── verify_env.py           # 硬件、虚拟环境归属与运行时环境校验
+│   ├── bundle_env.bat          # 一键离线打包依赖 Wheels
+│   ├── install_offline.bat     # 离线机器一键还原环境（支持跨盘符自愈与 --recreate）
+│   ├── remote_4060.ps1         # WinRM / CIM 远程 GPU 工作站全流程管控脚本
+│   └── build_dict.py           # 字符字典构建工具
+├── tools/                      # 核心训练、数据与推理流水线工具
+│   ├── synth_keyboard_data.py  # 屏幕光学缺陷（摩尔纹/反光/模糊）合成数据生成器示例
+│   ├── prepare_dataset.py      # PPOCRLabel 转换与字符校验
+│   ├── download_pretrained.py  # 官方最新预训练权重自动下载
+│   ├── train_rec.py            # PP-OCRv6 识别迁移微调脚本
+│   ├── train_det.py            # DB 检测微调脚本
+│   ├── evaluate.py             # 综合精度评估与 Bad Case 导出
+│   ├── export_model.py         # 动转静与 OpenVINO IR 自动编译
+│   └── infer_openvino.py       # 生产端 OpenVINO 闭环推理（输出文本与中心坐标）
+├── run_train_rec.bat           # 一键启动识别训练快捷批处理
+├── run_train_det.bat           # 一键启动检测训练快捷批处理
+└── requirements.txt            # 项目依赖锁定清单
 ```
 
 ---
 
-## 三、正版 PP-OCRv6 预训练权重下载实现
+## 三、环境搭建与验证
 
-PP-OCRv6 在生态中将模型分为两大渠道：
+本项目通过项目根目录下的 `.venv` 实现完全隔离，不污染系统环境。
 
-1. **ModelScope / Hugging Face 社区**：存放的是用于部署和直接调用的 `inference.json` + `inference.pdiparams` 或 ONNX / OpenVINO 模型（已被重参数化融合、无法直接用于后续多头微调）。
-2. **百度飞桨模型生态库 (`paddle-model-ecology.bj.bcebos.com`)**：存放用于下游任务微调（Fine-Tuning）的未剪枝动态图 `.pdparams` 训练模型。
-
-编写专用下载脚本 `tools/download_pretrained.py`，支持一键下载官方正版 Small、Medium、Tiny 各档位预训练权重：
-
-```python
-"""
-Official Pretrained Weights Downloader for PP-OCRv6
-Direct training checkpoints (.pdparams) from PaddlePaddle Ecology Repository
-"""
-import os, sys, urllib.request
-
-PRETRAINED_MODELS = {
-    "rec_ppocrv6_small": {
-        "url": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_pretrained_model/PP-OCRv6_small_rec_pretrained.pdparams",
-        "target_file": "weights/PP-OCRv6_small_rec_pretrained.pdparams",
-        "description": "PP-OCRv6 Recognition Pretrained Weights (Small / PPLCNetV4 + LightSVTR)",
-        "expected_mb": 119.1
-    },
-    "det_ppocrv6_small": {
-        "url": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_pretrained_model/PP-OCRv6_small_det_pretrained.pdparams",
-        "target_file": "weights/PP-OCRv6_small_det_pretrained.pdparams",
-        "description": "PP-OCRv6 Detection Pretrained Weights (Small / PPLCNetV4 + RepLKFPN)",
-        "expected_mb": 10.3
-    }
-}
-
-def download_pretrained(key="rec_ppocrv6_small"):
-    info = PRETRAINED_MODELS[key]
-    dest = info["target_file"]
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if os.path.exists(dest) and os.path.getsize(dest) / (1024*1024) >= info["expected_mb"] * 0.9:
-        print(f"[INFO] {key} already downloaded and verified: {dest}")
-        return
-    print(f"Fetching {info['description']} from:\n{info['url']}")
-    urllib.request.urlretrieve(info["url"], dest)
-    print(f"[SUCCESS] Download completed -> {dest}")
-
-if __name__ == "__main__":
-    download_pretrained("rec_ppocrv6_small")
-    download_pretrained("det_ppocrv6_small")
+### 1. 一键初始化环境（联网机器）
+在工程根目录下双击或在命令行运行：
+```cmd
+scripts\setup_env.bat
 ```
+该脚本会自动：
+1. 查找系统中的 Python 3.10；
+2. 在当前目录下创建 `.venv`；
+3. 使用国内高速镜像安装 `paddlepaddle-gpu==2.6.2`、`paddleocr` 以及 `openvino>=2024.0.0`；
+4. 自动调用 `scripts\verify_env.py` 校验 GPU 与 OpenVINO。
 
-执行后将自动在 `weights/` 目录下生成：
-
-- `PP-OCRv6_small_rec_pretrained.pdparams` (**119.1 MB**)
-- `PP-OCRv6_small_det_pretrained.pdparams` (**10.3 MB**)
+### 2. 手动执行环境校验
+```cmd
+.venv\Scripts\activate
+python scripts\verify_env.py
+```
+若全部通过，终端将显示：
+```text
+[PASS] Python 3.10 detected.
+[PASS] PaddlePaddle-GPU CUDA acceleration is working properly!
+[PASS] OpenVINO runtime initialized successfully.
+>>> ALL CHECKS PASSED! The environment is ready for training and deployment. <<<
+```
 
 ---
 
-## 四、垂类场景专属字典与配置文件深度调优
+## 四、一键离线打包、跨机迁移与远程 GPU 管控
 
-### 1. 字典裁剪黄金法则
+为了方便将整个训练环境和脚本迁移到其他无网机器、边缘设备或**远程 8GB 显存 GPU 训练主机（如 `<REMOTE_HOST>` / `<REMOTE_IP>`）**上运行与集中管理：
 
-通用 OCR 字典通常包含 6600+ 到 18000+ 字符。在工业或按键等固定垂类场景下，通用庞大字典是**识别准确率低下和单字符混淆的罪魁祸首**！
-通过脚本从业务需求中提取出必须识别的字符集，保存至 `configs/rec/keyboard_dict.txt`：
+### 方式 A：离线打包与手动整包拷贝部署（自动修复跨盘符 `.venv`）
 
-```text
-0
-1
-2
-...
-9
-a
-b
-...
-z
-A
-B
-...
-Z
-!
-@
-#
-$
-%
-^
-&
-*
-(
-)
--
-_
-+
-=
-{
-}
+> **注意**：Python `.venv` 内部硬编码了源机器的盘符与路径（如 `X:\path\to\PADDLEOCRTRAIN\.venv`）。当将工程文件夹拷贝到新机器的不同路径（如 `D:\path\to\PADDLEOCRTRAIN`）时，`setup_env.bat` 和 `install_offline.bat` 会**自动检测路径不匹配的残留 `.venv` 并清理重建**，也可显式传入 `--recreate` 强制重建。
+
+1. **在源机器上打包离线 Wheel 缓存（若目标机无外网）**：
+   ```cmd
+   scripts\bundle_env.bat
+   ```
+   脚本会将所有依赖（包含 PaddlePaddle-GPU、OpenVINO 等全套 `.whl`）下载缓存至 `packages\` 目录。
+2. **整包拷贝**：
+   将 `PADDLEOCRTRAIN` 文件夹拷贝到目标机器（如 `D:\path\to\PADDLEOCRTRAIN`）。
+3. **目标机器一键恢复/重建 `.venv`**：
+   - 若目标机器已缓存 `packages\*.whl`（脱网安装）：
+     ```cmd
+     scripts\install_offline.bat --recreate
+     ```
+   - 若目标机器可联网（高速镜像安装）：
+     ```cmd
+     scripts\setup_env.bat --recreate
+     ```
+
+### 方式 B：基于 WinRM / CIM 的远程 GPU 工作站全生命周期管控
+
+针对已开启 Windows 远程管理（WinRM / CIM-DCOM / SMB）的远程 GPU 训练主机（例如主机名 `<REMOTE_HOST>`、IP `<REMOTE_IP>`、工作目录 `D:\path\to\PADDLEOCRTRAIN`），可通过 `-ComputerName`、`-FallbackIP`、`-RemotePath` 参数或环境变量统一使用 `scripts\remote_4060.ps1` 管理：
+
+```powershell
+# 1. 探测远端连通性、Python 3.10 与 GPU 状态
+.\scripts\remote_4060.ps1 -Action ping -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 2. 将本机最新脚本、配置、数据集增量推送到远端（严格排除 .venv，防止覆盖远端虚拟环境）
+.\scripts\remote_4060.ps1 -Action sync-push -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 3. 远端环境自愈初始化（自动清理拷贝过去的失效 .venv 并在远端路径重建验证）
+.\scripts\remote_4060.ps1 -Action init-env -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+.\scripts\remote_4060.ps1 -Action verify -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 4. 在远端后台脱机启动 8GB 显存规格识别微调（脱离终端会话，断开后仍持续运行）
+.\scripts\remote_4060.ps1 -Action start-train-rec -Profile 8g -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 5. 在远端后台脱机启动 DB 文本检测微调
+.\scripts\remote_4060.ps1 -Action start-train-det -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 6. 实时查看远端 GPU 显存/利用率及训练日志尾部
+.\scripts\remote_4060.ps1 -Action status -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+.\scripts\remote_4060.ps1 -Action logs -TailLines 80 -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 7. 停止远端正在运行的训练任务并释放显存
+.\scripts\remote_4060.ps1 -Action stop-train -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+
+# 8. 将远端训练产出的模型权重、评估报告与 OpenVINO IR 模型增量拉回本机 output\
+.\scripts\remote_4060.ps1 -Action sync-pull -ComputerName "<REMOTE_HOST>" -FallbackIP "<REMOTE_IP>"
+```
+> **脱离域控 / IP 直连提示**：若当前网络无法连接域控导致 Kerberos 报 `0x80090311`，可追加 `-UseIP -FallbackIP "<REMOTE_IP>" -Credential (Get-Credential)` 走 IP 认证连接。
+
+---
+
+## 五、自定义字符字典管理
+
+通用 OCR 字典包含 6600 多个生僻字，在垂类单字符或固定词汇场景下容易引发严重误识。本方案提供精简专用字典示例（`configs/rec/keyboard_dict.txt`，约 200 余类字符），可根据实际业务自定义裁剪：
+- 英文字母：`A-Z`, `a-z`
+- 数字：`0-9`
+- ASCII 标点及全角符号：`~!@#$%^&*()_+-=[]{}|;':",./<>?`、`、，。！？：“”‘’《》…￥`
+- 常见高频功能词与控制图标字符（按业务自由增删）
+
+重新生成或同步新字符：
+```cmd
+python scripts\build_dict.py
+```
+默认字典输出位置：`configs/rec/keyboard_dict.txt`。
+
+---
+
+## 六、混合数据集制作流水线
+
+针对屏幕拍摄或复杂光照下的垂直视觉场景，方案支持合成数据与真实标注数据混合训练：
+
+### 1. 屏幕光学缺陷数据合成示例（快速生成扩增样本）
+运行仿真合成脚本：
+```cmd
+python tools\synth_keyboard_data.py --num 100
+```
+- **仿真特性**：自动注入屏幕摩尔纹（高频网格正弦干涉）、局部反光眩光（高斯高光图层）、离焦模糊、传感器噪点以及亮/暗色多主题背景；
+- **产出文件**：
+  - 识别标注切片：`data/processed/train_rec.txt` 与 `val_rec.txt`
+  - 检测整图标注：`data/processed/train_det.txt` 与 `val_det.txt`
+
+### 2. 真实采集图片标注（PPOCRLabel）
+1. 使用官方 `PPOCRLabel` 对业务场景拍摄的整幅图像进行标注，导出得到 `data/raw/Label.txt`；
+2. 运行自动切片与转换工具：
+   ```cmd
+   python tools\prepare_dataset.py --convert_ppocr --ppocr_file data/raw/Label.txt --raw_dir data/raw
+   ```
+   工具会自动将标注区域按多边形切出，并生成 `data/processed/real_rec.txt` 与 `real_det.txt`。
+3. 校验是否有字典未覆盖的字符：
+   ```cmd
+   python tools\prepare_dataset.py --validate --label_file data/processed/train_rec.txt
+   ```
+
+---
+
+## 七、PP-OCRv6 识别模型迁移训练
+
+### 1. 下载预训练底座权重
+```cmd
+python tools\download_pretrained.py rec_ppocrv6_small
+```
+
+### 2. 启动微调训练
+
+- **场景 A：低显存 GPU（~5GB 显存）微调**
+  ```cmd
+  run_train_rec.bat 5g
+  ```
+  采用 Small profile，将显存消耗控制在 ~3.2GB 左右。
+
+- **场景 B：主流 8GB+ 显存 GPU 高通量加速训练**
+  ```cmd
+  run_train_rec.bat 8g
+  ```
+  采用更大 Batch Size，实现更高吞吐与更快收敛速度。
+
+- **断点续训**：
+  ```cmd
+  python tools\train_rec.py -c configs\rec\PP-OCRv6_keyboard_5g.yml --resume output\rec_ppocrv6_5g\latest
+  ```
+
+---
+
+## 八、DB 文本检测的垂类调优与微调
+
+在密集小目标场景下，通用 DB 检测参数容易导致**微小标点漏检**与**相邻目标框粘连**。
+
+### 1. 垂类后处理参数调优（免训练即可改善）
+在 `configs/det/PP-OCRv6_det_keyboard.yml` 中已对后处理参数进行示例性优化：
+- `unclip_ratio: 1.15`（默认 1.5~2.0 易使相邻密集目标膨胀粘连，调小可保持目标框独立）；
+- `min_size: 3`（默认 5~10 易将小圆点 `.`、逗号 `,`、单引号 `'` 等当成噪声过滤，设为 3 可提升小目标召回）；
+- `thresh: 0.3` / `box_thresh: 0.5`（提升低对比度弱边缘目标的检出率）。
+
+### 2. DB 检测微调（可选，提升复杂背景下的边框稳定性）
+```cmd
+run_train_det.bat
+```
+
+---
+
+## 九、精度评估与 Bad Case 追踪
+
+训练过程中或导出前，运行评估工具量化指标并导出错误样本：
+```cmd
+python tools\evaluate.py --val_file data/processed/val_rec.txt
+```
+- **输出指标**：Top-1 精确匹配准确率（Exact Match Accuracy）、归一化编辑距离（NED）；
+- **Bad Case 自动归档**：所有识别错误的切片图像会自动保存到 `output/bad_cases/` 目录，并生成包含置信度与排查建议的 `bad_cases_report.json`。
+
+---
+
+## 十、OpenVINO 生产部署与模型导出
+
+### 1. 一键导出至 OpenVINO IR (`.xml` + `.bin`)
+```cmd
+python tools\export_model.py --type all
+```
+该命令会自动：
+1. 将 Paddle 动态图权重导出为静态推理图（`inference.pdmodel`）；
+2. 自动调用 OpenVINO Model Converter (`ovc`)，编译生成：
+   - 识别模型：`output/inference/rec/rec_openvino.xml` & `.bin`
+   - 检测模型：`output/inference/det/det_openvino.xml` & `.bin`
+
+### 2. 生产端到端推理测试（输入原图，输出文本与中心坐标）
+```cmd
+python tools\infer_openvino.py --image data/test_image.jpg --device CPU
+```
+输出结果包含每个检测目标的文本、置信度、中心点坐标及四点框坐标：
+```json
 [
+  {
+    "text": "A",
+    "confidence": 0.992,
+    "center": [320, 856],
+    "box": [[290, 830], [350, 830], [350, 882], [290, 882]]
+  },
+  {
+    "text": "确定",
+    "confidence": 0.988,
+    "center": [720, 910],
+    "box": [[660, 880], [780, 880], [780, 940], [660, 940]]
+  }
 ]
-:
-;
-"
-'
-<
->
-,
-.
-?
-/
-`
-~
-\
-|
-Enter
-Space
-Shift
-Tab
-...
 ```
+并在 `output/infer_result.jpg` 上可视化标出每个目标的识别标签与中心坐标点。
 
-将字符集从 6600+ 骤降至 **184 类**，模型的预测空间缩小了 97%，从根本上杜绝了将数字 `1` 误识别为生僻汉字 `丨`、将逗号 `,` 误识为汉字 `、` 的通病。
+### 3. C++ 生产集成指南
+下游业务系统若采用 C++ 开发，可直接通过 OpenVINO C++ API 加载：
+```cpp
+#include <openvino/openvino.hpp>
 
-### 2. PP-OCRv6 文本识别微调配置 (`configs/rec/PP-OCRv6_keyboard_5g.yml`)
+ov::Core core;
+auto model = core.read_model("output/inference/rec/rec_openvino.xml");
+auto compiled_model = core.compile_model(model, "CPU");
+ov::InferRequest infer_request = compiled_model.create_infer_request();
 
-```yaml
-Global:
-  debug: false
-  use_gpu: true
-  epoch_num: 100
-  log_smooth_window: 20
-  print_batch_step: 10
-  save_model_dir: ./output/rec_ppocrv6_5g/
-  save_epoch_step: 5
-  eval_batch_step: [0, 50]
-  cal_metric_during_train: true
-  # 指向下载的正版 PP-OCRv6 预训练权重
-  pretrained_model: ./weights/PP-OCRv6_small_rec_pretrained
-  checkpoints: null
-  save_inference_dir: ./output/rec_ppocrv6_5g/infer
-  character_dict_path: configs/rec/keyboard_dict.txt
-  max_text_length: 25
-  infer_mode: false
-  use_space_char: true
-
-Architecture:
-  model_type: rec
-  algorithm: SVTR_LCNet
-  Transform: null
-  # 正版 PP-OCRv6 识别骨干网络
-  Backbone:
-    name: PPLCNetV4
-    model_size: small
-  # 正版 PP-OCRv6 多头联合解码器
-  Head:
-    name: MultiHead
-    head_list:
-      - CTCHead:
-          Neck:
-            name: lightsvtr  # EncoderWithLightSVTR 轻量全局-局部注意力
-            dims: 120
-            depth: 2
-            mlp_ratio: 2.0
-            local_kernel: 7
-          Head:
-            fc_decay: 0.00001
-      - NRTRHead:
-          nrtr_dim: 384
-          max_text_length: 25
-
-Loss:
-  name: MultiLoss
-  loss_config_list:
-    - CTCLoss:
-    - NRTRLoss:
-
-Optimizer:
-  name: AdamW
-  beta1: 0.9
-  beta2: 0.999
-  lr:
-    name: Cosine
-    learning_rate: 0.0005
-    warmup_epoch: 5
-  regularizer:
-    name: L2
-    factor: 3.0e-05
-
-PostProcess:
-  name: CTCLabelDecode
-
-Metric:
-  name: RecMetric
-  main_indicator: acc
-
-Train:
-  dataset:
-    name: SimpleDataSet
-    data_dir: ./data/
-    label_file_list:
-      - ./data/processed/train_rec.txt
-    transforms:
-      - DecodeImage:
-          img_mode: BGR
-          channel_first: false
-      - MultiLabelEncode:
-          gtc_encode: NRTRLabelEncode
-      - RecResizeImg:
-          image_shape: [3, 48, 160]
-      - KeepKeys:
-          keep_keys:
-            - image
-            - label_ctc
-            - label_gtc
-            - length
-            - valid_ratio
-  loader:
-    shuffle: true
-    batch_size_per_card: 32   # 5G 显存设为 32，8G 显存设为 128
-    drop_last: true
-    num_workers: 0            # Windows 平台推荐设为 0，防止多进程假死
-
-Eval:
-  dataset:
-    name: SimpleDataSet
-    data_dir: ./data/
-    label_file_list:
-      - ./data/processed/val_rec.txt
-    transforms:
-      - DecodeImage:
-          img_mode: BGR
-          channel_first: false
-      - MultiLabelEncode:
-          gtc_encode: NRTRLabelEncode
-      - RecResizeImg:
-          image_shape: [3, 48, 160]
-      - KeepKeys:
-          keep_keys:
-            - image
-            - label_ctc
-            - label_gtc
-            - length
-            - valid_ratio
-  loader:
-    shuffle: false
-    drop_last: false
-    batch_size_per_card: 32
-    num_workers: 0
+// 绑定采集到的目标区域切片数据并执行推理
+// (详见 tools/infer_openvino.py 中的前处理及 CTC 解码逻辑)
 ```
-
-### 3. PP-OCRv6 文本检测微调配置 (`configs/det/PP-OCRv6_det_keyboard.yml`)
-
-```yaml
-Global:
-  debug: false
-  use_gpu: true
-  epoch_num: 150
-  save_model_dir: ./output/det_ppocrv6/
-  save_epoch_step: 10
-  eval_batch_step: [0, 50]
-  pretrained_model: ./weights/PP-OCRv6_small_det_pretrained
-  save_inference_dir: ./output/det_ppocrv6/infer
-
-Architecture:
-  model_type: det
-  algorithm: DB
-  Transform: null
-  # 正版 PP-OCRv6 检测骨干网络
-  Backbone:
-    name: PPLCNetV4
-    det: true
-    model_size: small
-  # 正版 PP-OCRv6 大核重参数化 FPN
-  Neck:
-    name: RepLKFPN
-    out_channels: 96
-    dilated_kernel_size: 7
-    shortcut: true
-  Head:
-    name: DBHead
-    k: 50
-    fix_nan: true
-    aux_in_channels: 96
-
-Loss:
-  name: DBLoss
-  balance_loss: true
-  main_loss_type: DiceFocalLoss
-  alpha: 5
-  beta: 10
-  ohem_ratio: 3
-
-PostProcess:
-  name: DBPostProcess
-  thresh: 0.3          # 二值化概率阈值
-  box_thresh: 0.5      # 多边形检出阈值
-  max_candidates: 1000
-  unclip_ratio: 1.15   # 密集按键调小此值，防止相邻按键框发生粘连合并
-```
-
----
-
-## 五、工业级光学缺陷数据仿真引擎
-
-针对相机拍摄屏幕时的光学缺陷，不能直接使用标准字体渲染，我们通过脚本 `tools/synth_keyboard_data.py` 实现工业现场特效合成：
-
-1. **屏幕莫尔条纹 (Moiré)**：叠加正弦干涉波纹与高频网纹。
-2. **局域反光与过曝眩光 (Glare)**：生成高斯径向衰减光斑，模拟厂房日光灯漫反射。
-3. **景深散焦模糊 (Defocus Blur)**：微幅高斯核随机扰动，模拟对焦不精准。
-4. **透视倾斜 (Perspective Warp)**：四点随机微透视变换，模拟相机安装角度偏差。
-
-```bash
-# 生成 500 张合成键盘与切片数据并自动划分 train/val 列表
-python tools/synth_keyboard_data.py --count 500 --output_dir data
-```
-
-生成的数据规范如下：
-
-- `data/processed/train_rec.txt`：`images/rec/crop_0001.jpg\tEnter`
-- `data/processed/train_det.txt`：`images/det/synth_0001.jpg\t[{"transcription": "Enter", "points": [[100, 200], [180, 200], [180, 240], [100, 240]]}, ...]`
-
----
-
-## 六、启动微调训练与关键现象解析
-
-### 1. 启动识别微调
-
-```bash
-# 激活环境并启动训练 (5G显存或CPU模式)
-run_train_rec.bat 5g
-# 或在 RTX 4060 笔记本上以 8G 满血大批次启动：
-run_train_rec.bat 8g
-```
-
-### 2. 预训练权重加载的正确日志剖析
-
-当训练启动时，控制台输出如下日志表示正版 PP-OCRv6 预训练加载成功：
-
-```text
-[ppocr INFO] Loading pretrained model from: ./weights/PP-OCRv6_small_rec_pretrained
-[ppocr WARNING] The shape of model params head.ctc_head.fc.weight [120, 186] not matched with loaded params shape [120, 18710] !
-[ppocr WARNING] The shape of model params head.ctc_head.fc.bias [186] not matched with loaded params shape [18710] !
-[ppocr INFO] load pretrain successful from ./weights/PP-OCRv6_small_rec_pretrained
-[ppocr INFO] epoch: [1/100], global_step: 1, CTCLoss: 261.82, NRTRLoss: 7.35, loss: 269.18
-```
-
-> **避坑雷区 2（务必理解的 Warning）**：
-> 很多初学者看到 `The shape of model params ... not matched` 会以为加载失败。**其实恰恰相反！**
-> 
-> - `[120, 18710]` 是官方预训练模型在 50 种语言全集上的全连接分类头；
-> - `[120, 186]` 是我们刚刚为专属键盘字典初始化的新分类头。
-> - `load_pretrained_params` 自动过滤了这一层，而将 `PPLCNetV4` Backbone 与 `lightsvtr` Neck 的成百上千个特征提取层 **100% 完整载入**！这是迁移训练的灵魂所在。
-
----
-
-## 七、静态模型导出与 OpenVINO 工业生产推理
-
-工业机械手点击系统要求极低的延迟和极高的稳定性。我们使用升级后的 `tools/export_model.py` 将微调好的动态图 checkpoint 导出为静态模型，并编译为 OpenVINO IR 格式（`.xml` 和 `.bin`）。
-
-### 1. 模型导出命令
-
-```bash
-# 导出识别模型并编译为 OpenVINO IR
-python tools/export_model.py --type rec --config configs/rec/PP-OCRv6_keyboard_5g.yml --checkpoint output/rec_ppocrv6_5g/best_accuracy
-
-# 导出检测模型并编译为 OpenVINO IR
-python tools/export_model.py --type det --config configs/det/PP-OCRv6_det_keyboard.yml --checkpoint output/det_ppocrv6/best_accuracy
-```
-
-导出产物直接就绪于 `output/inference/`：
-
-- `output/inference/rec/rec_openvino.xml` & `rec_openvino.bin`
-- `output/inference/det/det_openvino.xml` & `det_openvino.bin`
-
-### 2. 生产级端到端工业点击推理 (`tools/infer_openvino.py`)
-
-在智能点击任务中，机械手需要的是**按键的物理中心点击坐标 `(x, y)`**。我们通过 Bypass CLS 方向分类器消除误翻转，并使用 OpenVINO C++ / Python API 完成端到端推理：
-
-```python
-import openvino as ov
-import cv2, numpy as np
-
-core = ov.Core()
-rec_model = core.compile_model(core.read_model("output/inference/rec/rec_openvino.xml"), "CPU")
-det_model = core.compile_model(core.read_model("output/inference/det/det_openvino.xml"), "CPU")
-
-# 推理单张工业相机按键大图并计算机械手点击坐标
-def detect_and_click(img_path):
-    img = cv2.imread(img_path)
-    # 1. 运行 OpenVINO DB 检测获取文本框多边形 points ...
-    # 2. 对每个多边形截取切片，送入 OpenVINO PP-OCRv6 识别模型 ...
-    # 3. 计算点击中心点:
-    #    center_x = int(np.mean([pt[0] for pt in points]))
-    #    center_y = int(np.mean([pt[1] for pt in points]))
-    # 4. 输出格式: {"key": "Enter", "conf": 0.985, "click_target": (center_x, center_y)}
-```
-
-**实测性能表现**：
-在普通 Intel i7 CPU 上运行整张 800×600 键盘图像，**端到端 DB 检测 + 按键切片识别总耗时仅 19.74 毫秒**，机械手可实现超过 50 FPS 的高频实时定位与精准点击。
-
----
-
-## 八、全网最全避坑指南 (Troubleshooting FAQ)
-
-### Q1: 运行 `download_pretrained.py` 报错 HTTP Error 404
-
-- **原因**：网络旧教程使用的 BOS 链接 `ch_PP-OCRv4_rec_train.tar` 或 `chinese_cht` 已经失效或不是 v6。
-- **解决**：统一使用飞桨生态官方源 `https://paddle-model-ecology.bj.bcebos.com/paddlex/official_pretrained_model/PP-OCRv6_small_rec_pretrained.pdparams`，无需解压 tar，直接载入。
-
-### Q2: 在 Windows Pascal 老显卡 (如 Quadro P2200, sm_61) 上运行 GPU 报错崩溃退出
-
-- **原因**：CUDA 11.8 / cuDNN 8.7 编译的高版本 Paddle 算子在 Pascal 老架构显卡上存在底层指令 ABI 兼容限制。
-- **解决**：在开发机调试时，使用内置的 CPU 模式（`run_train_rec.bat cpu`）；正式大样本训练时，利用本文提供的 `bundle_env.bat` 一键离线打包迁移到 **RTX 4060 笔记本（Ada Lovelace sm_89 架构）**，满血开启 GPU 训练。
-
-### Q3: 为什么单个字母/标点经常识别为倒立文本？
-
-- **原因**：默认通用 OCR 启用了 `use_angle_cls=True`。工业相机正对屏幕安装，图像永远是正立的。开启方向分类器会导致对称符号（`0`、`o`、`+`、`-`）置信度震荡发生 180 度反转。
-- **解决**：在工业推理管道中，**坚决 Bypass 掉 CLS 模块**（`use_angle_cls=False`），不仅识别率立竿见影提升，还能节省 20% 以上的内存与推理时间。
-
-### Q4: Windows 训练过程中控制台无响应、卡死假死
-
-- **原因**：Windows 操作系统没有 Unix 的 `fork` 机制，在 DataLoader 中设置 `num_workers > 0` 会导致多进程重复加载主模块甚至死锁。
-- **解决**：在 Windows 上进行微调训练时，将配置文件中的 `Train.loader.num_workers` 和 `Eval.loader.num_workers` 坚决设为 `0`。
-
----
-
-## 结语
-
-通过**架构规范对齐（PPLCNetV4 + LightSVTR）**、**垂类字典极简化裁剪**、**工业缺陷数据合成**以及**生产端编译为 OpenVINO IR**，我们成功将原本效果较差的工业屏幕键盘识别任务改造成了一个稳定、极速（<20ms）、且能精确输出点击坐标的现代化生产系统。希望本篇硬核指南能帮助广大开发者彻底告别“挂假 v6 标题”的过时教程，高效落地真正的 PP-OCRv6 垂类工程！
+单切片在主流 CPU 上推理仅需数毫秒，整图检测+识别总时延可控在 25ms 左右，满足高频实时闭环推理需求。

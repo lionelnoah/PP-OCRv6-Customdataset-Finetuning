@@ -1,0 +1,47 @@
+# Python Virtual Environment
+/.venv/
+/venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Datasets & Debug Artifacts (Never commit datasets)
+/data/
+/exampledata/
+/debug_boxes/
+/debug_crops/
+/debug_*.png
+/debug_*.jpg
+*.cach
+Label.txt
+fileState.txt
+rec_gt.txt
+
+# Paddle / OpenVINO Training Outputs & Weights
+/output/
+/weights/
+*.pdmodel
+*.pdiparams
+*.pdparams
+*.pdopt
+*.pdstates
+*.states
+*.onnx
+*.xml
+*.bin
+
+# Offline Package Cache, Release Bundles & Archives
+/packages/
+/release/
+*.whl
+*.tar
+*.tar.gz
+*.zip
+*.rar
+*.7z
+
+# Local Scratch & AI Assistant Workflow Files
+/scratch/
+/.agents/
+scripts/tmp_check.py

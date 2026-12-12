@@ -1,0 +1,28 @@
+# PaddleOCR Keyboard Transfer Training & OpenVINO Deployment Dependencies
+# Python Target: 3.10 (Recommended for PaddlePaddle-GPU Windows)
+
+# Core Deep Learning Framework
+# For CUDA 11.8/12.x on Windows:
+# Official paddle wheel source: -f https://www.paddlepaddle.org.cn/whl/windows/mkl/avx/stable.html
+paddlepaddle-gpu>=2.6.0; sys_platform == 'win32'
+
+# PaddleOCR & Vision Libraries
+paddleocr>=2.8.0
+opencv-python>=4.8.0
+Pillow>=9.5.0
+numpy>=1.23.5,<2.0.0
+pyyaml>=6.0
+shapely>=2.0.0
+scikit-image>=0.20.0
+tqdm>=4.65.0
+lmdb>=1.4.0
+albumentations>=1.3.0
+rapidfuzz>=3.0.0
+
+# OpenVINO Runtime & Converter for Production Inference
+openvino>=2024.0.0
+openvino-telemetry>=2024.0.0
+
+# Packaging & Export Utilities
+paddle2onnx>=1.1.0
+onnx>=1.14.0
